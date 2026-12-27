@@ -28,6 +28,7 @@ load_dotenv(BACKEND_DIR / ".env")
 from app.core.config import get_settings, normalize_database_url  # noqa: E402
 from app.core.database import Base  # noqa: E402
 from app.modules.auth import models as auth_models  # noqa: E402, F401
+from app.modules.clips import models as clip_models  # noqa: E402, F401
 from app.modules.projects import models as project_models  # noqa: E402, F401
 
 config = context.config

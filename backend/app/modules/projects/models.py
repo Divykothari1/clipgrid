@@ -49,6 +49,10 @@ class ProjectStatus(str, enum.Enum):
     PROCESSING = "processing"
     FAILED = "failed"
     TRANSCRIBED = "transcribed"
+    SLICING = "slicing"
+    RENDERING = "rendering"
+    PARTIALLY_RENDERED = "partially_rendered"
+    READY = "ready"
     CANCELLED = "cancelled"
 
 
@@ -87,6 +91,16 @@ PHASE2_STAGES: tuple[StageName, ...] = (
 TERMINAL_PHASE2_STATUSES: frozenset[str] = frozenset(
     {
         ProjectStatus.TRANSCRIBED.value,
+        ProjectStatus.FAILED.value,
+        ProjectStatus.CANCELLED.value,
+    }
+)
+
+TERMINAL_PHASE3_STATUSES: frozenset[str] = frozenset(
+    {
+        ProjectStatus.TRANSCRIBED.value,
+        ProjectStatus.PARTIALLY_RENDERED.value,
+        ProjectStatus.READY.value,
         ProjectStatus.FAILED.value,
         ProjectStatus.CANCELLED.value,
     }

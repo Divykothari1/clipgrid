@@ -50,6 +50,19 @@ class Settings(BaseSettings):
     whisper_compute_type: str = Field(default="auto", alias="WHISPER_COMPUTE_TYPE")
     ytdlp_cookies_file: str = Field(default="", alias="YTDLP_COOKIES_FILE")
 
+    # Phase 3A: Slicer & dual 9:16 FFmpeg render engine
+    video_encoder: str = Field(default="auto", alias="VIDEO_ENCODER")
+    clip_output_width: int = Field(default=1080, gt=0, alias="CLIP_OUTPUT_WIDTH")
+    clip_output_height: int = Field(default=1920, gt=0, alias="CLIP_OUTPUT_HEIGHT")
+    clip_output_fps: int = Field(default=30, gt=0, alias="CLIP_OUTPUT_FPS")
+    default_slice_seconds: int = Field(
+        default=45, ge=15, le=180, alias="DEFAULT_SLICE_SECONDS"
+    )
+    default_render_batch_size: int = Field(
+        default=3, ge=1, le=50, alias="DEFAULT_RENDER_BATCH_SIZE"
+    )
+    clip_subtitle_font: str = Field(default="Arial", alias="CLIP_SUBTITLE_FONT")
+
     @property
     def storage_local_path(self) -> Path:
         raw = Path(self.storage_local_dir)

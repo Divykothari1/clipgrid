@@ -39,7 +39,7 @@ from app.modules.auth.models import User
 from app.workers.queue import QueueUnavailableError, enqueue_pipeline
 
 from .models import (
-    TERMINAL_PHASE2_STATUSES,
+    TERMINAL_PHASE3_STATUSES,
     ClippingMode,
     Project,
     ProjectStatus,
@@ -411,7 +411,7 @@ async def stream_project_events(
 
     async def event_generator() -> AsyncIterator[str]:
         yield _format_sse("snapshot", initial_snapshot)
-        if initial_snapshot["status"] in TERMINAL_PHASE2_STATUSES:
+        if initial_snapshot["status"] in TERMINAL_PHASE3_STATUSES:
             return
 
         last_status = initial_snapshot["status"]
@@ -429,7 +429,7 @@ async def stream_project_events(
                     current = get_user_project(poll_db, project_id, user_id, with_stages=True)
                     if current is None:
                         return
-                    if current.status in TERMINAL_PHASE2_STATUSES and current.status != last_status:
+                    if current.status in TERMINAL_PHASE3_STATUSES and current.status != last_status:
                         yield _format_sse("update", build_sse_snapshot(current))
                         return
                 continue
@@ -438,7 +438,7 @@ async def stream_project_events(
             event_status = event.get("status")
             if isinstance(event_status, str):
                 last_status = event_status
-                if event_status in TERMINAL_PHASE2_STATUSES:
+                if event_status in TERMINAL_PHASE3_STATUSES:
                     return
 
         # Graceful DB-polling fallback if Redis pub/sub is temporarily offline.
@@ -451,7 +451,7 @@ async def stream_project_events(
                         return
                     snap = build_sse_snapshot(current)
                 yield _format_sse("update", snap)
-                if snap["status"] in TERMINAL_PHASE2_STATUSES:
+                if snap["status"] in TERMINAL_PHASE3_STATUSES:
                     return
 
     return StreamingResponse(

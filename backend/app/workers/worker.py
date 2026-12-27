@@ -13,7 +13,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[2]
 load_dotenv(BACKEND_DIR / ".env")
 
 from app.core.config import get_settings  # noqa: E402
-from app.workers.pipeline import run_phase2_pipeline  # noqa: E402
+from app.workers.pipeline import run_clip_pipeline, run_phase2_pipeline  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -39,12 +39,28 @@ async def process_project_pipeline(
     return final_status
 
 
+async def process_clip_pipeline(
+    ctx: dict[str, Any],
+    project_id: str,
+    options: dict[str, Any] | None = None,
+) -> str:
+    """ARQ task executing Phase 3 DETECT_OR_SLICE -> RENDER_9x16 -> READY."""
+    logger.info(
+        "Worker picked up clip pipeline project=%s job_id=%s",
+        project_id,
+        ctx.get("job_id"),
+    )
+    final_status = await run_clip_pipeline(project_id, options or {})
+    logger.info("Worker finished clip pipeline project=%s status=%s", project_id, final_status)
+    return final_status
+
+
 class WorkerSettings:
     """ARQ worker configuration."""
 
-    functions = [process_project_pipeline]
+    functions = [process_project_pipeline, process_clip_pipeline]
     redis_settings = RedisSettings.from_dsn(get_settings().redis_url)
-    # Conservative concurrency suited for local RTX 3050 (4 GB VRAM).
-    max_jobs = 2
+    # Single concurrent GPU/media job keeps RTX 3050 (4 GB VRAM) safely bounded.
+    max_jobs = 1
     job_timeout = 3600
     keep_result = 3600

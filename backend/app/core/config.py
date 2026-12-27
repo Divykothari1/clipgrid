@@ -40,6 +40,21 @@ class Settings(BaseSettings):
     app_name: str = Field(default="ClipGrid", alias="APP_NAME")
     auto_create_tables: bool = Field(default=False, alias="AUTO_CREATE_TABLES")
 
+    # Phase 2A: Queue, storage, ingestion & transcription
+    redis_url: str = Field(default="redis://localhost:6381/0", alias="REDIS_URL")
+    storage_backend: str = Field(default="local", alias="STORAGE_BACKEND")
+    storage_local_dir: str = Field(default="storage", alias="STORAGE_LOCAL_DIR")
+    max_upload_mb: int = Field(default=1024, gt=0, alias="MAX_UPLOAD_MB")
+    whisper_model_size: str = Field(default="small", alias="WHISPER_MODEL_SIZE")
+    whisper_device: str = Field(default="auto", alias="WHISPER_DEVICE")
+    whisper_compute_type: str = Field(default="auto", alias="WHISPER_COMPUTE_TYPE")
+    ytdlp_cookies_file: str = Field(default="", alias="YTDLP_COOKIES_FILE")
+
+    @property
+    def storage_local_path(self) -> Path:
+        raw = Path(self.storage_local_dir)
+        return raw if raw.is_absolute() else (BACKEND_DIR / raw).resolve()
+
     @property
     def sqlalchemy_database_url(self) -> str:
         return normalize_database_url(self.database_url)

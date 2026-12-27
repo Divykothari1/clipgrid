@@ -15,6 +15,7 @@ load_dotenv(BACKEND_DIR / ".env")
 
 from app.core import Base, engine, get_settings, health_router  # noqa: E402
 from app.modules.auth import router as auth_router  # noqa: E402
+from app.modules.projects import router as projects_router  # noqa: E402
 
 settings = get_settings()
 
@@ -42,3 +43,4 @@ app.add_middleware(
 
 app.include_router(health_router)
 app.include_router(auth_router)
+app.include_router(projects_router)

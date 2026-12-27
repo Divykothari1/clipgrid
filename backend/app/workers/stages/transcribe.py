@@ -3,14 +3,77 @@
 from __future__ import annotations
 
 import logging
+import wave
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 logger = logging.getLogger(__name__)
+
+EXPECTED_SAMPLE_RATE = 16_000
+EXPECTED_CHANNELS = 1
+EXPECTED_SAMPLE_WIDTH = 2  # 16-bit PCM
+
+_GPU_FALLBACK_MARKERS: tuple[str, ...] = (
+    "cuda",
+    "cudnn",
+    "cublas",
+    "curand",
+    "out of memory",
+    "no kernel image",
+    "library",
+    "dll",
+)
 
 
 class TranscribeError(RuntimeError):
     """Raised when faster-whisper transcription fails on all available devices."""
+
+
+def load_pcm16_wav_as_float32(wav_path: Path) -> np.ndarray:
+    """Decode a mono 16 kHz 16-bit PCM WAV file into a 1D float32 numpy array.
+
+    Passing a numpy array directly into ``WhisperModel.transcribe`` bypasses
+    ``faster_whisper.audio.decode_audio`` / PyAV (``av.open(..., metadata_errors=...)``),
+    which breaks with ``av==19.1.0``.
+    """
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            if nchannels != EXPECTED_CHANNELS:
+                raise TranscribeError(
+                    f"Expected mono ({EXPECTED_CHANNELS}-channel) WAV, got {nchannels} channels."
+                )
+            if sampwidth != EXPECTED_SAMPLE_WIDTH:
+                raise TranscribeError(
+                    f"Expected 16-bit PCM ({EXPECTED_SAMPLE_WIDTH}-byte) WAV, got {sampwidth * 8}-bit."
+                )
+            if framerate != EXPECTED_SAMPLE_RATE:
+                raise TranscribeError(
+                    f"Expected {EXPECTED_SAMPLE_RATE} Hz WAV, got {framerate} Hz."
+                )
+            frames = wf.readframes(wf.getnframes())
+    except TranscribeError:
+        raise
+    except (OSError, wave.Error) as exc:
+        raise TranscribeError(
+            f"Failed to read WAV file '{wav_path.name}': {exc}"
+        ) from exc
+
+    return np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+
+
+def _is_gpu_fallback_error(exc: Exception) -> bool:
+    """Return True only for likely CUDA/GPU/library errors worth retrying on CPU."""
+    if isinstance(exc, (TypeError, ValueError, FileNotFoundError, wave.Error, TranscribeError)):
+        return False
+    if not isinstance(exc, (RuntimeError, OSError)):
+        return False
+    message = str(exc).lower()
+    return any(marker in message for marker in _GPU_FALLBACK_MARKERS)
 
 
 def _candidate_targets(device: str, compute_type: str) -> list[tuple[str, str]]:
@@ -30,7 +93,7 @@ def _candidate_targets(device: str, compute_type: str) -> list[tuple[str, str]]:
 
 
 def _run_whisper_once(
-    audio_path: Path,
+    audio_array: np.ndarray,
     *,
     model_size: str,
     device: str,
@@ -47,7 +110,7 @@ def _run_whisper_once(
     )
     model = WhisperModel(model_size, device=device, compute_type=compute_type)
     segments_iter, info = model.transcribe(
-        str(audio_path),
+        audio_array,
         word_timestamps=True,
         vad_filter=True,
         language=language if language and language != "auto" else None,
@@ -108,13 +171,16 @@ def transcribe_audio_file(
     if not src.is_file():
         raise TranscribeError(f"Audio file not found for transcription: {src.name}")
 
+    # Load and validate PCM16 16 kHz mono WAV once before touching GPU/Whisper weights.
+    audio_array = load_pcm16_wav_as_float32(src)
+
     targets = _candidate_targets(device, compute_type)
     last_error: Exception | None = None
 
     for idx, (target_device, target_compute) in enumerate(targets):
         try:
             return _run_whisper_once(
-                src,
+                audio_array,
                 model_size=model_size,
                 device=target_device,
                 compute_type=target_compute,
@@ -123,7 +189,12 @@ def transcribe_audio_file(
         except Exception as exc:
             last_error = exc
             has_fallback = idx < len(targets) - 1
-            if has_fallback:
+            should_fallback = (
+                has_fallback
+                and target_device == "cuda"
+                and _is_gpu_fallback_error(exc)
+            )
+            if should_fallback:
                 logger.warning(
                     "faster-whisper failed on %s/%s (%s); falling back to %s/%s.",
                     target_device,
@@ -132,12 +203,14 @@ def transcribe_audio_file(
                     targets[idx + 1][0],
                     targets[idx + 1][1],
                 )
-            else:
-                logger.error(
-                    "faster-whisper failed on final target %s/%s: %s",
-                    target_device,
-                    target_compute,
-                    exc,
-                )
+                continue
+
+            logger.error(
+                "faster-whisper failed on %s/%s (no fallback): %s",
+                target_device,
+                target_compute,
+                exc,
+            )
+            raise TranscribeError(f"Transcription failed: {exc}") from exc
 
     raise TranscribeError(f"Transcription failed: {last_error}") from last_error

@@ -4,23 +4,27 @@
 
 import { config } from "../config";
 
-export interface PostgresHealth {
+export interface ServiceHealth {
   status: "up" | "down" | string;
   latency_ms: number | null;
   error: string | null;
 }
 
 export interface HealthResponse {
-  status: "ok" | "error" | string;
+  status: "ok" | "degraded" | "error" | string;
   service: string;
   version: string;
   phase: string;
-  postgres: PostgresHealth;
+  postgres: ServiceHealth;
+  redis?: ServiceHealth;
 }
+
+export type HealthState = "healthy" | "degraded" | "down" | "offline";
 
 export interface HealthResult {
   reachable: boolean;
   healthy: boolean;
+  state: HealthState;
   httpStatus: number | null;
   data: HealthResponse | null;
   error: string | null;
@@ -39,21 +43,38 @@ export async function fetchBackendHealth(
     });
 
     const data = (await response.json()) as HealthResponse;
-    const healthy =
-      response.ok && data.status === "ok" && data.postgres?.status === "up";
+    const pgUp = data.postgres?.status === "up";
+    const redisUp = !data.redis || data.redis.status === "up";
+
+    let state: HealthState;
+    let error: string | null = null;
+
+    if (!response.ok || !pgUp || data.status === "error") {
+      state = "down";
+      error = data.postgres?.error ?? "PostgreSQL health check failed.";
+    } else if (!redisUp || data.status === "degraded") {
+      state = "degraded";
+      error =
+        data.redis?.error ??
+        "Redis queue is offline. Start clipgrid-redis on port 6381.";
+    } else {
+      state = "healthy";
+    }
 
     return {
       reachable: true,
-      healthy,
+      healthy: state === "healthy",
+      state,
       httpStatus: response.status,
       data,
-      error: healthy ? null : data.postgres?.error ?? "Database health check failed.",
+      error,
       checkedAt,
     };
   } catch {
     return {
       reachable: false,
       healthy: false,
+      state: "offline",
       httpStatus: null,
       data: null,
       error: "API unreachable. Start FastAPI on port 8000.",

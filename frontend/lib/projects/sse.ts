@@ -11,7 +11,7 @@ import { getAccessToken } from "../auth/storage";
 import { config } from "../config";
 import { getProject } from "./api";
 import {
-  TERMINAL_PHASE2_STATUSES,
+  TERMINAL_STATUSES,
   type ProjectDetail,
   type ProjectSsePayload,
 } from "./types";
@@ -67,7 +67,7 @@ export function subscribeToProjectStream({
         const detail = await getProject(projectId);
         if (closed) return;
         onFullRefresh?.(detail);
-        if (TERMINAL_PHASE2_STATUSES.has(detail.status)) {
+        if (TERMINAL_STATUSES.has(detail.status)) {
           cleanup();
         }
       } catch {
@@ -101,8 +101,8 @@ export function subscribeToProjectStream({
       try {
         const payload = JSON.parse(event.data) as ProjectSsePayload;
         onEvent(payload);
-        if (TERMINAL_PHASE2_STATUSES.has(payload.status)) {
-          // Fetch full detail once so transcript_summary & artifact booleans are fresh.
+        if (TERMINAL_STATUSES.has(payload.status)) {
+          // Fetch full detail immediately so checkpoint pills & clip counts stay fresh without manual refresh.
           void getProject(projectId)
             .then((detail) => {
               if (!closed) onFullRefresh?.(detail);

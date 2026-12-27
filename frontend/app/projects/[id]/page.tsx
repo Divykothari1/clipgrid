@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import {
@@ -10,17 +10,23 @@ import {
   ChevronDown,
   FileAudio,
   FileJson,
+  FileText,
   FileVideo,
+  Film,
   Loader2,
   Radio,
   RotateCcw,
   Trash2,
   Upload,
+  Workflow,
   Youtube,
 } from "lucide-react";
 
 import { useAuth } from "@/components/auth/AuthProvider";
 import { FormAlert } from "@/components/auth/FormAlert";
+import { ClipGridPanel } from "@/components/clips/ClipGridPanel";
+import { ClipPreviewModal } from "@/components/clips/ClipPreviewModal";
+import { SlicerConfigPanel } from "@/components/clips/SlicerConfigPanel";
 import { StudioShell } from "@/components/layout/StudioShell";
 import { DeleteProjectModal } from "@/components/projects/DeleteProjectModal";
 import { PipelineStepper } from "@/components/projects/PipelineStepper";
@@ -31,18 +37,24 @@ import {
 } from "@/components/projects/ProjectStatusBadge";
 import { TranscriptPanel } from "@/components/projects/TranscriptPanel";
 import { ApiError } from "@/lib/apiClient";
+import { deleteClip, listClips, renderClips } from "@/lib/clips/api";
+import type { Clip, ClipListResponse } from "@/lib/clips/types";
 import { deleteProject, getProject, retryProject } from "@/lib/projects/api";
 import {
   subscribeToProjectStream,
   type StreamConnectionState,
 } from "@/lib/projects/sse";
 import {
-  TERMINAL_PHASE2_STATUSES,
+  ACTIVE_PHASE3_STATUSES,
+  TERMINAL_STATUSES,
   formatDuration,
   type ProjectDetail,
   type ProjectSsePayload,
   type RetryableStageName,
+  type TemplateType,
 } from "@/lib/projects/types";
+
+type DetailTab = "studio" | "pipeline" | "transcript";
 
 const RETRY_OPTIONS: RetryableStageName[] = [
   "DOWNLOAD",
@@ -88,13 +100,23 @@ export default function ProjectDetailPage() {
   const { isLoading, isAuthenticated } = useAuth();
 
   const [project, setProject] = useState<ProjectDetail | null>(null);
+  const [clipList, setClipList] = useState<ClipListResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadingClips, setLoadingClips] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<DetailTab>("pipeline");
+  const tabInitializedRef = useRef(false);
+
   const [streamState, setStreamState] =
     useState<StreamConnectionState>("closed");
+  const [streamEpoch, setStreamEpoch] = useState(0);
+
   const [retrying, setRetrying] = useState(false);
+  const [clipActionBusy, setClipActionBusy] = useState(false);
   const [retryMenuOpen, setRetryMenuOpen] = useState(false);
+  const [previewClip, setPreviewClip] = useState<Clip | null>(null);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
@@ -104,35 +126,72 @@ export default function ProjectDetailPage() {
     }
   }, [isAuthenticated, isLoading, router]);
 
-  const loadProject = useCallback(async () => {
+  const loadClips = useCallback(async (quiet = false) => {
     if (!projectId) return;
-    setError(null);
-    setLoading(true);
+    if (!quiet) setLoadingClips(true);
     try {
-      const detail = await getProject(projectId);
-      setProject(detail);
-    } catch (err) {
-      setError(
-        err instanceof ApiError
-          ? err.detail
-          : "Could not load project details."
-      );
+      const res = await listClips(projectId);
+      setClipList(res);
+    } catch {
+      // Keep previous clip list if a background refresh briefly fails.
     } finally {
-      setLoading(false);
+      if (!quiet) setLoadingClips(false);
     }
   }, [projectId]);
+
+  const loadProject = useCallback(
+    async (quiet = false) => {
+      if (!projectId) return;
+      if (!quiet) {
+        setError(null);
+        setLoading(true);
+      }
+      try {
+        const detail = await getProject(projectId);
+        setProject(detail);
+        if (!tabInitializedRef.current) {
+          tabInitializedRef.current = true;
+          const transcribeDone = detail.stages.some(
+            (s) => s.stage_name === "TRANSCRIBE" && s.status === "completed"
+          );
+          if (
+            transcribeDone ||
+            detail.status === "transcribed" ||
+            detail.status === "slicing" ||
+            detail.status === "rendering" ||
+            detail.status === "partially_rendered" ||
+            detail.status === "ready"
+          ) {
+            setActiveTab("studio");
+          }
+        }
+      } catch (err) {
+        if (!quiet) {
+          setError(
+            err instanceof ApiError
+              ? err.detail
+              : "Could not load project details."
+          );
+        }
+      } finally {
+        if (!quiet) setLoading(false);
+      }
+    },
+    [projectId]
+  );
 
   useEffect(() => {
     if (isAuthenticated && projectId) {
       void loadProject();
+      void loadClips();
     }
-  }, [isAuthenticated, projectId, loadProject]);
+  }, [isAuthenticated, projectId, loadProject, loadClips]);
 
-  // Open SSE stream whenever the project is in a non-terminal state.
+  // Subscribe to SSE whenever project is in a non-terminal status or after a new job starts.
   const projectStatus = project?.status;
   useEffect(() => {
     if (!isAuthenticated || !projectId || !projectStatus) return;
-    if (TERMINAL_PHASE2_STATUSES.has(projectStatus)) {
+    if (TERMINAL_STATUSES.has(projectStatus)) {
       setStreamState("closed");
       return;
     }
@@ -141,9 +200,15 @@ export default function ProjectDetailPage() {
       projectId,
       onEvent: (payload) => {
         setProject((prev) => (prev ? applySseUpdate(prev, payload) : prev));
+        if (TERMINAL_STATUSES.has(payload.status)) {
+          // Immediately refresh project & clips so checkpoint pills update without Ctrl+R.
+          void loadProject(true);
+          void loadClips(true);
+        }
       },
       onFullRefresh: (detail) => {
         setProject(detail);
+        void loadClips(true);
       },
       onStateChange: (next) => {
         setStreamState(next);
@@ -151,22 +216,160 @@ export default function ProjectDetailPage() {
     });
 
     return () => unsubscribe();
-  }, [isAuthenticated, projectId, projectStatus]);
+  }, [isAuthenticated, projectId, projectStatus, streamEpoch, loadProject, loadClips]);
+
+  // Poll clips list every 3s while slicing/rendering or while any clip is queued/rendering.
+  const hasActiveClipJob =
+    Boolean(projectStatus && ACTIVE_PHASE3_STATUSES.has(projectStatus)) ||
+    Boolean(
+      clipList?.items.some(
+        (c) => c.status === "queued" || c.status === "rendering"
+      )
+    );
+
+  useEffect(() => {
+    if (!isAuthenticated || !projectId || !hasActiveClipJob) return;
+    const timer = window.setInterval(() => {
+      void loadClips(true);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [isAuthenticated, projectId, hasActiveClipJob, loadClips]);
+
+  // Keep preview modal metadata synced when clips update live.
+  useEffect(() => {
+    if (!previewClip || !clipList) return;
+    const fresh = clipList.items.find((c) => c.id === previewClip.id);
+    if (fresh && fresh.updated_at !== previewClip.updated_at) {
+      setPreviewClip(fresh);
+    }
+  }, [clipList, previewClip]);
 
   async function handleRetry(fromStage?: RetryableStageName) {
     if (!project) return;
     setRetryMenuOpen(false);
     setActionError(null);
+    setActionNotice(null);
     setRetrying(true);
     try {
       const res = await retryProject(project.id, fromStage);
       setProject(res.project);
+      setStreamEpoch((e) => e + 1);
+      setActionNotice(res.message);
     } catch (err) {
       setActionError(
         err instanceof ApiError ? err.detail : "Retry request failed."
       );
     } finally {
       setRetrying(false);
+    }
+  }
+
+  async function handleClipJobQueued(message: string) {
+    setActionError(null);
+    setActionNotice(message);
+    setActiveTab("studio");
+    await Promise.all([loadProject(true), loadClips(true)]);
+    setStreamEpoch((e) => e + 1);
+  }
+
+  async function handleRenderNextBatch(batchSize: number) {
+    if (!project) return;
+    setActionError(null);
+    setActionNotice(null);
+    setClipActionBusy(true);
+    try {
+      const res = await renderClips(project.id, { batch_size: batchSize });
+      await handleClipJobQueued(res.message);
+    } catch (err) {
+      setActionError(
+        err instanceof ApiError ? err.detail : "Could not queue render batch."
+      );
+    } finally {
+      setClipActionBusy(false);
+    }
+  }
+
+  async function handleRenderAllRemaining() {
+    if (!project) return;
+    setActionError(null);
+    setActionNotice(null);
+    setClipActionBusy(true);
+    try {
+      const res = await renderClips(project.id, { render_all: true });
+      await handleClipJobQueued(res.message);
+    } catch (err) {
+      setActionError(
+        err instanceof ApiError
+          ? err.detail
+          : "Could not queue remaining renders."
+      );
+    } finally {
+      setClipActionBusy(false);
+    }
+  }
+
+  async function handleRenderSingleClip(clip: Clip, forceRerender: boolean) {
+    if (!project) return;
+    setActionError(null);
+    setActionNotice(null);
+    setClipActionBusy(true);
+    try {
+      const res = await renderClips(project.id, {
+        clip_ids: [clip.id],
+        force_rerender: forceRerender,
+      });
+      await handleClipJobQueued(res.message);
+    } catch (err) {
+      setActionError(
+        err instanceof ApiError ? err.detail : "Could not queue clip render."
+      );
+    } finally {
+      setClipActionBusy(false);
+    }
+  }
+
+  async function handleRerenderWithTemplate(
+    clip: Clip,
+    templateType: TemplateType
+  ) {
+    if (!project) return;
+    setActionError(null);
+    setActionNotice(null);
+    setClipActionBusy(true);
+    try {
+      const res = await renderClips(project.id, {
+        clip_ids: [clip.id],
+        force_rerender: true,
+        template_type: templateType,
+      });
+      setPreviewClip(null);
+      await handleClipJobQueued(`Re-rendering Part ${clip.part_number} with ${templateType}...`);
+    } catch (err) {
+      setActionError(
+        err instanceof ApiError ? err.detail : "Could not re-render clip."
+      );
+    } finally {
+      setClipActionBusy(false);
+    }
+  }
+
+  async function handleDeleteClip(clip: Clip) {
+    setActionError(null);
+    setActionNotice(null);
+    setClipActionBusy(true);
+    try {
+      await deleteClip(clip.id);
+      if (previewClip?.id === clip.id) {
+        setPreviewClip(null);
+      }
+      await loadClips(true);
+      setActionNotice(`Deleted ${clip.title}.`);
+    } catch (err) {
+      setActionError(
+        err instanceof ApiError ? err.detail : "Could not delete clip."
+      );
+    } finally {
+      setClipActionBusy(false);
     }
   }
 
@@ -213,8 +416,16 @@ export default function ProjectDetailPage() {
         : "border-white/10 bg-white/[0.03] text-zinc-400";
 
   const isFailed = project?.status === "failed";
-  const isProcessing = project?.status === "processing";
+  const isBusy =
+    project?.status === "processing" ||
+    project?.status === "slicing" ||
+    project?.status === "rendering";
   const isYoutube = project?.source_type === "youtube";
+  const transcribeCompleted = Boolean(
+    project?.stages.some(
+      (s) => s.stage_name === "TRANSCRIBE" && s.status === "completed"
+    )
+  );
   const failedStage =
     project?.failed_stage &&
     RETRY_OPTIONS.includes(project.failed_stage as RetryableStageName)
@@ -223,8 +434,8 @@ export default function ProjectDetailPage() {
 
   return (
     <StudioShell
-      pageTitle={project?.title ?? "Project Pipeline"}
-      pageSubtitle="Live SSE progress, checkpoint inspection & transcript viewer"
+      pageTitle={project?.title ?? "Project Studio"}
+      pageSubtitle="Clip Studio, live SSE pipeline & transcript viewer"
     >
       <div className="mb-5">
         <Link
@@ -303,12 +514,20 @@ export default function ProjectDetailPage() {
                       {formatDuration(project.duration_seconds)}
                     </code>
                   </span>
+                  {clipList && clipList.total > 0 && (
+                    <>
+                      <span className="text-zinc-600">·</span>
+                      <span className="font-mono text-emerald-300">
+                        {clipList.rendered_count}/{clipList.total} rendered
+                      </span>
+                    </>
+                  )}
                 </div>
               </div>
 
               {/* Actions */}
               <div className="flex shrink-0 flex-wrap items-center gap-2">
-                {!isProcessing && (
+                {!isBusy && (
                   <div className="relative inline-flex rounded-lg">
                     <button
                       type="button"
@@ -376,9 +595,13 @@ export default function ProjectDetailPage() {
                 <span className="font-mono text-zinc-400">
                   {project.current_stage
                     ? `Current Stage: ${project.current_stage}`
-                    : project.status === "transcribed"
-                      ? "Phase 2 pipeline complete — ready for Phase 3+"
-                      : "Waiting for worker"}
+                    : project.status === "ready"
+                      ? "All 9:16 clips rendered and ready"
+                      : project.status === "partially_rendered"
+                        ? "Clips partially rendered — ready to render remaining batch"
+                        : project.status === "transcribed"
+                          ? "Transcript ready — slice & render 9:16 clips below"
+                          : "Waiting for worker"}
                 </span>
                 <span className="font-mono font-semibold text-white">
                   {project.progress_pct}%
@@ -389,7 +612,8 @@ export default function ProjectDetailPage() {
                   className={`h-full rounded-full transition-all duration-300 ${
                     isFailed
                       ? "bg-rose-500"
-                      : project.status === "transcribed"
+                      : project.status === "ready" ||
+                          project.status === "transcribed"
                         ? "bg-emerald-400"
                         : "bg-gradient-to-r from-violet-500 to-cyan-400"
                   }`}
@@ -444,6 +668,12 @@ export default function ProjectDetailPage() {
 
           <FormAlert message={actionError} />
 
+          {actionNotice && !actionError && (
+            <div className="rounded-xl border border-cyan-500/25 bg-cyan-500/10 px-4 py-2.5 text-xs text-cyan-200">
+              {actionNotice}
+            </div>
+          )}
+
           {/* Actionable Failure Banner */}
           {isFailed && project.error_message && (
             <section className="rounded-2xl border border-rose-500/35 bg-rose-500/[0.08] p-5">
@@ -486,19 +716,140 @@ export default function ProjectDetailPage() {
             </section>
           )}
 
-          {/* Pipeline Stepper */}
-          <PipelineStepper
-            stages={project.stages}
-            projectStatus={project.status}
-          />
+          {/* Workspace Tabs */}
+          <div className="flex flex-wrap items-center gap-1.5 border-b border-white/[0.08] pb-px">
+            {(
+              [
+                {
+                  id: "studio" as const,
+                  label: "Clip Studio",
+                  icon: Film,
+                  count: clipList?.total,
+                },
+                {
+                  id: "pipeline" as const,
+                  label: "Pipeline & Checkpoints",
+                  icon: Workflow,
+                },
+                {
+                  id: "transcript" as const,
+                  label: "Transcript",
+                  icon: FileText,
+                  count: project.transcript_summary?.segment_count,
+                },
+              ]
+            ).map((tab) => {
+              const Icon = tab.icon;
+              const isActive = activeTab === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setActiveTab(tab.id)}
+                  className={`inline-flex items-center gap-2 border-b-2 px-4 py-2.5 text-xs font-semibold transition-colors ${
+                    isActive
+                      ? "border-violet-400 text-white"
+                      : "border-transparent text-zinc-400 hover:text-zinc-200"
+                  }`}
+                >
+                  <Icon
+                    className={`h-3.5 w-3.5 ${
+                      isActive ? "text-cyan-400" : "text-zinc-500"
+                    }`}
+                  />
+                  {tab.label}
+                  {typeof tab.count === "number" && tab.count > 0 && (
+                    <span className="rounded-full bg-white/[0.07] px-1.5 py-0.5 font-mono text-[10px] text-zinc-300">
+                      {tab.count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
 
-          {/* Transcript Panel */}
-          <TranscriptPanel
-            projectId={project.id}
-            summary={project.transcript_summary}
-          />
+          {/* Active Tab Content */}
+          {activeTab === "studio" && (
+            <div className="space-y-6">
+              {transcribeCompleted ? (
+                <>
+                  <SlicerConfigPanel
+                    projectId={project.id}
+                    initialTemplate={project.template_type}
+                    disabled={isBusy || clipActionBusy}
+                    hasExistingClips={Boolean(clipList && clipList.total > 0)}
+                    onJobQueued={(msg) => void handleClipJobQueued(msg)}
+                  />
+                  <ClipGridPanel
+                    clipList={clipList}
+                    loading={loadingClips}
+                    busy={isBusy || clipActionBusy}
+                    onRefresh={() => void loadClips()}
+                    onRenderNextBatch={(size) => void handleRenderNextBatch(size)}
+                    onRenderAllRemaining={() => void handleRenderAllRemaining()}
+                    onPreviewClip={(clip) => setPreviewClip(clip)}
+                    onRenderClip={(clip, force) =>
+                      void handleRenderSingleClip(clip, force)
+                    }
+                    onDeleteClip={(clip) => void handleDeleteClip(clip)}
+                  />
+                </>
+              ) : (
+                <div className="rounded-2xl border border-dashed border-white/10 bg-[#0d0d15]/80 p-10 text-center">
+                  <Film className="mx-auto h-8 w-8 text-zinc-600" />
+                  <h3 className="mt-3 text-sm font-semibold text-zinc-200">
+                    Waiting for Transcription Checkpoint
+                  </h3>
+                  <p className="mt-1 text-xs text-zinc-500">
+                    Complete the <code className="font-mono">TRANSCRIBE</code>{" "}
+                    stage in <strong>Pipeline &amp; Checkpoints</strong> to
+                    unlock sequential slicing and 9:16 rendering.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab("pipeline")}
+                    className="mt-4 rounded-lg border border-white/10 bg-white/[0.04] px-3.5 py-2 text-xs font-medium text-zinc-200 hover:bg-white/[0.08]"
+                  >
+                    View Pipeline Progress
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {activeTab === "pipeline" && (
+            <PipelineStepper
+              stages={project.stages}
+              projectStatus={project.status}
+            />
+          )}
+
+          {activeTab === "transcript" && (
+            <>
+              {project.transcript_summary ? (
+                <TranscriptPanel
+                  projectId={project.id}
+                  summary={project.transcript_summary}
+                />
+              ) : (
+                <div className="rounded-2xl border border-dashed border-white/10 bg-[#0d0d15]/80 p-10 text-center text-xs text-zinc-500">
+                  Transcript will appear here automatically once the{" "}
+                  <code className="font-mono">TRANSCRIBE</code> stage completes.
+                </div>
+              )}
+            </>
+          )}
         </div>
       )}
+
+      <ClipPreviewModal
+        clip={previewClip}
+        busy={isBusy || clipActionBusy}
+        onClose={() => setPreviewClip(null)}
+        onRerenderTemplate={(clip, tpl) =>
+          void handleRerenderWithTemplate(clip, tpl)
+        }
+      />
 
       <DeleteProjectModal
         projectTitle={deleteModalOpen && project ? project.title : null}

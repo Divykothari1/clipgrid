@@ -32,26 +32,6 @@ export interface RoadmapModuleItem {
 
 export const UPCOMING_MODULES: RoadmapModuleItem[] = [
   {
-    title: "Multi-Part Slicer",
-    shortLabel: "Multi-Part Slicer",
-    phase: "Phase 3",
-    phaseBadge: "P3",
-    description:
-      "Fixed 30s, 45s, and 60s sequential slicing with sentence-boundary snapping and deterministic batch numbering.",
-    icon: Scissors,
-    accent: "text-cyan-300 bg-cyan-500/10 border-cyan-500/20",
-  },
-  {
-    title: "9:16 Templates: Gaming Split & Cinema Center",
-    shortLabel: "9:16 Templates",
-    phase: "Phase 3",
-    phaseBadge: "P3",
-    description:
-      "Config-driven FFmpeg layouts via render_config JSON: 30/40/30 gaming_split and blurred-band cinema_center.",
-    icon: Film,
-    accent: "text-violet-300 bg-violet-500/10 border-violet-500/20",
-  },
-  {
     title: "AI Highlights",
     shortLabel: "AI Highlights",
     phase: "Phase 4",
@@ -83,6 +63,17 @@ export const UPCOMING_MODULES: RoadmapModuleItem[] = [
   },
 ];
 
+const ACTIVE_STUDIO_LINKS: Array<{
+  label: string;
+  phaseBadge: string;
+  href: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { label: "Pipeline", phaseBadge: "P2", href: "/projects", icon: Workflow },
+  { label: "Multi-Part Slicer", phaseBadge: "P3", href: "/projects", icon: Scissors },
+  { label: "9:16 Templates", phaseBadge: "P3", href: "/projects", icon: Film },
+];
+
 function getInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   if (parts.length === 0) return "CG";
@@ -98,7 +89,7 @@ interface StudioShellProps {
 
 export function StudioShell({
   pageTitle,
-  pageSubtitle = "Creator Studio · Phase 2B",
+  pageSubtitle = "Creator Studio · Phase 3B",
   children,
 }: StudioShellProps) {
   const pathname = usePathname();
@@ -148,24 +139,39 @@ export function StudioShell({
             Overview
           </Link>
 
-          <Link
-            href="/projects"
-            className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-sm font-medium transition-colors ${
-              isProjects
-                ? "border-cyan-500/25 bg-cyan-500/10 text-cyan-200"
-                : "border-transparent text-zinc-300 hover:bg-white/[0.04] hover:text-white"
-            }`}
-          >
-            <span className="flex min-w-0 items-center gap-2.5">
-              <Workflow
-                className={`h-4 w-4 shrink-0 ${isProjects ? "text-cyan-400" : "text-violet-400"}`}
-              />
-              <span className="truncate">Checkpointed Pipeline</span>
-            </span>
-            <span className="shrink-0 rounded border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-cyan-300">
-              P2
-            </span>
-          </Link>
+          {ACTIVE_STUDIO_LINKS.map((item) => {
+            const Icon = item.icon;
+            const active = isProjects && item.label === "Pipeline";
+            return (
+              <Link
+                key={item.label}
+                href={item.href}
+                className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-sm font-medium transition-colors ${
+                  active
+                    ? "border-cyan-500/25 bg-cyan-500/10 text-cyan-200"
+                    : "border-transparent text-zinc-300 hover:bg-white/[0.04] hover:text-white"
+                }`}
+              >
+                <span className="flex min-w-0 items-center gap-2.5">
+                  <Icon
+                    className={`h-4 w-4 shrink-0 ${
+                      active ? "text-cyan-400" : "text-violet-400"
+                    }`}
+                  />
+                  <span className="truncate">{item.label}</span>
+                </span>
+                <span
+                  className={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold ${
+                    item.phaseBadge === "P3"
+                      ? "border-violet-500/30 bg-violet-500/10 text-violet-300"
+                      : "border-cyan-500/30 bg-cyan-500/10 text-cyan-300"
+                  }`}
+                >
+                  {item.phaseBadge}
+                </span>
+              </Link>
+            );
+          })}
 
           <div className="px-3 pb-2 pt-5 text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
             Upcoming Modules

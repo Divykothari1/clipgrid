@@ -157,13 +157,57 @@ def _build_title(part_number: int, total_parts: int, excerpt: str | None) -> str
     return full
 
 
+def _next_word_or_segment_start(
+    segments: list[dict[str, Any]],
+    after_time: float,
+    total_duration: float,
+) -> float:
+    """Find the earliest word/segment start strictly after ``after_time``."""
+    earliest = total_duration
+    for seg in segments:
+        words = seg.get("words")
+        if isinstance(words, list) and words:
+            for word in words:
+                if not isinstance(word, dict):
+                    continue
+                ws = word.get("start")
+                if isinstance(ws, (int, float)) and float(ws) > after_time + 0.01:
+                    earliest = min(earliest, float(ws))
+        else:
+            ss = seg.get("start")
+            if isinstance(ss, (int, float)) and float(ss) > after_time + 0.01:
+                earliest = min(earliest, float(ss))
+    return earliest
+
+
+def _apply_breathing_tail(
+    cut_time: float,
+    reason: str,
+    segments: list[dict[str, Any]],
+    total_duration: float,
+    max_pad_seconds: float = 0.25,
+) -> float:
+    """Add a gentle breathing tail inside silence after a sentence/pause cut."""
+    if max_pad_seconds <= 0 or reason not in ("sentence_end", "pause_gap"):
+        return round(cut_time, 3)
+    next_start = _next_word_or_segment_start(segments, cut_time, total_duration)
+    gap = next_start - cut_time
+    if gap <= 0.12:
+        return round(cut_time, 3)
+    # Place the continuous boundary slightly past the final syllable while leaving
+    # clean silence before the next clip's first word.
+    pad = min(max_pad_seconds, gap * 0.5)
+    return round(min(total_duration, cut_time + pad), 3)
+
+
 def plan_sequential_slices(
     duration_seconds: float,
     transcript_data: dict[str, Any] | None = None,
     target_seconds: float = 45.0,
     *,
     min_tail_seconds: float = 12.0,
-    snap_window_seconds: float = 8.0,
+    snap_window_seconds: float = 10.0,
+    tail_pad_seconds: float = 0.25,
 ) -> list[dict[str, Any]]:
     """Split a video sequentially into sentence-snapped multi-part clips.
 
@@ -223,8 +267,15 @@ def plan_sequential_slices(
             candidates,
             snap_window_seconds,
         )
-        raw_ranges.append((round(cursor, 3), cut_time, reason))
-        cursor = cut_time
+        padded_cut = _apply_breathing_tail(
+            cut_time,
+            reason,
+            segments,
+            total_duration,
+            max_pad_seconds=tail_pad_seconds,
+        )
+        raw_ranges.append((round(cursor, 3), padded_cut, reason))
+        cursor = padded_cut
 
     # Defensive tail merge if snapping left a tiny final sliver.
     if len(raw_ranges) >= 2:

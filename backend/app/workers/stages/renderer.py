@@ -205,13 +205,21 @@ def _escape_ass_text(text: str) -> str:
     )
 
 
+def _chunk_text_len(items: list[tuple[float, float, str]]) -> int:
+    return sum(len(w) for _, _, w in items) + max(0, len(items) - 1)
+
+
 def _group_words_into_chunks(
     words: list[dict[str, Any]],
     *,
     clip_start: float,
     clip_end: float,
-    chunk_size: int = 4,
+    max_words: int = 4,
+    max_total_chars: int = 42,
+    max_line_chars: int = 24,
+    pause_break_seconds: float = 0.45,
 ) -> list[list[tuple[float, float, str]]]:
+    """Group timed words into readable, character-bounded chunks with orphan merging."""
     clipped: list[tuple[float, float, str]] = []
     for w in words:
         if not isinstance(w, dict):
@@ -232,13 +240,130 @@ def _group_words_into_chunks(
     chunks: list[list[tuple[float, float, str]]] = []
     current: list[tuple[float, float, str]] = []
     for item in clipped:
+        if current:
+            gap = item[0] - current[-1][1]
+            proposed_len = _chunk_text_len(current) + 1 + len(item[2])
+            if (
+                gap >= pause_break_seconds
+                or len(current) >= max_words
+                or proposed_len > max_total_chars
+            ):
+                chunks.append(current)
+                current = []
         current.append(item)
-        if len(current) >= chunk_size or item[2].endswith((".", "?", "!")):
+        if item[2].endswith((".", "?", "!")):
             chunks.append(current)
             current = []
     if current:
         chunks.append(current)
-    return chunks
+
+    # Orphan 1-word pass: merge lonely single-word flashes into an adjacent chunk
+    # when separated by a short pause and within character limits.
+    merged: list[list[tuple[float, float, str]]] = []
+    idx = 0
+    while idx < len(chunks):
+        chunk = chunks[idx]
+        if len(chunk) == 1:
+            word_item = chunk[0]
+            can_merge_prev = False
+            if merged:
+                prev = merged[-1]
+                prev_gap = word_item[0] - prev[-1][1]
+                prev_len = _chunk_text_len(prev) + 1 + len(word_item[2])
+                if (
+                    prev_gap < pause_break_seconds
+                    and prev_len <= max_total_chars
+                    and not prev[-1][2].endswith((".", "?", "!"))
+                ):
+                    can_merge_prev = True
+
+            can_merge_next = False
+            if not can_merge_prev and idx + 1 < len(chunks):
+                nxt = chunks[idx + 1]
+                next_gap = nxt[0][0] - word_item[1]
+                next_len = len(word_item[2]) + 1 + _chunk_text_len(nxt)
+                if (
+                    next_gap < pause_break_seconds
+                    and next_len <= max_total_chars
+                    and not word_item[2].endswith((".", "?", "!"))
+                ):
+                    can_merge_next = True
+
+            if can_merge_prev:
+                merged[-1] = [*merged[-1], word_item]
+                idx += 1
+                continue
+            if can_merge_next:
+                chunks[idx + 1] = [word_item, *chunks[idx + 1]]
+                idx += 1
+                continue
+
+            # Even across punctuation, avoid flashing a tiny word immediately before a long line
+            # when it fits comfortably on line 1 without blowing past max_total_chars.
+            if idx + 1 < len(chunks):
+                nxt = chunks[idx + 1]
+                next_gap = nxt[0][0] - word_item[1]
+                if (
+                    next_gap < 0.25
+                    and len(word_item[2]) + 1 + len(nxt[0][2]) <= max_line_chars
+                    and len(word_item[2]) + 1 + _chunk_text_len(nxt) <= max_total_chars
+                ):
+                    chunks[idx + 1] = [word_item, *chunks[idx + 1]]
+                    idx += 1
+                    continue
+
+        merged.append(chunk)
+        idx += 1
+
+    return merged
+
+
+def _split_chunk_into_balanced_lines(
+    words: list[str],
+    *,
+    max_line_chars: int = 24,
+) -> int | None:
+    """Return index where to insert ``\\N`` for 2 balanced lines, or ``None`` if 1 line fits."""
+    if len(words) < 2:
+        return None
+    full_len = sum(len(w) for w in words) + (len(words) - 1)
+    if full_len <= max_line_chars:
+        return None
+
+    best_split: int | None = None
+    best_score: tuple[int, int] | None = None
+    for split_idx in range(1, len(words)):
+        left_len = sum(len(w) for w in words[:split_idx]) + (split_idx - 1)
+        right_len = sum(len(w) for w in words[split_idx:]) + (len(words) - split_idx - 1)
+        overflow = max(0, left_len - max_line_chars) + max(0, right_len - max_line_chars)
+        imbalance = abs(left_len - right_len)
+        score = (overflow, imbalance)
+        if best_score is None or score < best_score:
+            best_score = score
+            best_split = split_idx
+    return best_split
+
+
+def _wrap_plain_text_lines(text: str, *, max_line_chars: int = 24) -> list[str]:
+    """Wrap segment-level caption text into chunks of at most 2 lines <= max_line_chars."""
+    words = text.split()
+    if not words:
+        return []
+    lines: list[str] = []
+    current: list[str] = []
+    for word in words:
+        if current and len(" ".join(current)) + 1 + len(word) > max_line_chars:
+            lines.append(" ".join(current))
+            current = [word]
+        else:
+            current.append(word)
+    if current:
+        lines.append(" ".join(current))
+
+    events: list[str] = []
+    for i in range(0, len(lines), 2):
+        events.append(r"\N".join(lines[i : i + 2]))
+    return events
 
 
 def generate_ass_subtitles(
@@ -257,8 +382,10 @@ def generate_ass_subtitles(
     uppercase_captions: bool = True,
     highlight_color_bgr: str = "&H0015CCFA&",  # warm amber-gold in ASS BGR
     words_per_chunk: int = 4,
+    max_line_chars: int = 24,
+    max_total_chars: int = 42,
 ) -> str:
-    """Generate a valid ASS subtitle script with relative timing and PART X/N badge."""
+    """Generate a valid ASS subtitle script with character-aware wrapping and PART X/N badge."""
     clip_duration = max(0.2, clip_end - clip_start)
     resolved_template = resolve_template_type(template_type)
     safe_font = font_name.strip() or "Arial"
@@ -275,7 +402,7 @@ def generate_ass_subtitles(
         "ScriptType: v4.00+",
         f"PlayResX: {output_width}",
         f"PlayResY: {output_height}",
-        "WrapStyle: 2",
+        "WrapStyle: 0",
         "ScaledBorderAndShadow: yes",
         "",
         "[V4+ Styles]",
@@ -286,8 +413,8 @@ def generate_ass_subtitles(
             "Alignment, MarginL, MarginR, MarginV, Encoding"
         ),
         (
-            f"Style: Caption,{safe_font},62,&H00FFFFFF,&H0000FFFF,&H000A0A0F,&H80000000,"
-            f"-1,0,0,0,100,100,1,0,1,5,2,2,70,70,{caption_margin_v},1"
+            f"Style: Caption,{safe_font},52,&H00FFFFFF,&H0000FFFF,&H0008080D,&HA0000000,"
+            f"-1,0,0,0,100,100,0.5,0,1,6,3,2,80,80,{caption_margin_v},1"
         ),
         (
             f"Style: PartBadge,{safe_font},38,&H00FFFFFF,&H00FFFFFF,&H005B21B6,&HC8141024,"
@@ -324,25 +451,39 @@ def generate_ass_subtitles(
                         words,
                         clip_start=clip_start,
                         clip_end=clip_end,
-                        chunk_size=words_per_chunk,
+                        max_words=words_per_chunk,
+                        max_total_chars=max_total_chars,
+                        max_line_chars=max_line_chars,
                     )
                     for chunk in chunks:
+                        display_words = [
+                            _escape_ass_text(raw_w.upper() if uppercase_captions else raw_w)
+                            for _, _, raw_w in chunk
+                        ]
+                        split_idx = _split_chunk_into_balanced_lines(
+                            display_words,
+                            max_line_chars=max_line_chars,
+                        )
                         for active_idx, (w_start, w_end, _) in enumerate(chunk):
-                            rendered_words: list[str] = []
-                            for idx, (_, _, raw_w) in enumerate(chunk):
-                                clean = _escape_ass_text(
-                                    raw_w.upper() if uppercase_captions else raw_w
-                                )
+                            rendered_tokens: list[str] = []
+                            for idx, clean in enumerate(display_words):
                                 if idx == active_idx:
-                                    rendered_words.append(
+                                    rendered_tokens.append(
                                         f"{{\\c{highlight_color_bgr}}}{clean}{{\\c&H00FFFFFF&}}"
                                     )
                                 else:
-                                    rendered_words.append(clean)
+                                    rendered_tokens.append(clean)
+
+                            if split_idx is not None:
+                                line1 = " ".join(rendered_tokens[:split_idx])
+                                line2 = " ".join(rendered_tokens[split_idx:])
+                                payload = f"{line1}\\N{line2}"
+                            else:
+                                payload = " ".join(rendered_tokens)
+
                             lines.append(
                                 f"Dialogue: 1,{_format_ass_time(w_start)},"
-                                f"{_format_ass_time(w_end)},Caption,,0,0,0,,"
-                                f"{' '.join(rendered_words)}"
+                                f"{_format_ass_time(w_end)},Caption,,0,0,0,,{payload}"
                             )
                 else:
                     text = str(seg.get("text") or "").strip()
@@ -350,11 +491,24 @@ def generate_ass_subtitles(
                         continue
                     rel_start = max(0.0, float(seg_start) - clip_start)
                     rel_end = min(clip_duration, max(rel_start + 0.1, float(seg_end) - clip_start))
-                    clean_text = _escape_ass_text(text.upper() if uppercase_captions else text)
-                    lines.append(
-                        f"Dialogue: 1,{_format_ass_time(rel_start)},"
-                        f"{_format_ass_time(rel_end)},Caption,,0,0,0,,{clean_text}"
+                    formatted_text = text.upper() if uppercase_captions else text
+                    wrapped_events = _wrap_plain_text_lines(
+                        formatted_text,
+                        max_line_chars=max_line_chars,
                     )
+                    if not wrapped_events:
+                        continue
+                    span = (rel_end - rel_start) / len(wrapped_events)
+                    for ev_idx, ev_text in enumerate(wrapped_events):
+                        ev_start = rel_start + ev_idx * span
+                        ev_end = rel_start + (ev_idx + 1) * span
+                        escaped_ev = r"\N".join(
+                            _escape_ass_text(part) for part in ev_text.split(r"\N")
+                        )
+                        lines.append(
+                            f"Dialogue: 1,{_format_ass_time(ev_start)},"
+                            f"{_format_ass_time(ev_end)},Caption,,0,0,0,,{escaped_ev}"
+                        )
 
     return "\n".join(lines) + "\n"
 
@@ -439,7 +593,7 @@ def build_filter_complex(
             f"crop={out_width}:{mid_h},setsar=1[mid];"
             f"[vbg]scale={out_width}:{bot_h}:force_original_aspect_ratio=increase,"
             f"crop={out_width}:{bot_h},boxblur=luma_radius={blur_radius}:luma_power=2,"
-            f"eq=brightness=-0.12,setsar=1[bot];"
+            f"eq=brightness=-0.18,setsar=1[bot];"
             f"[top][mid][bot]vstack=inputs=3{sub_suffix}[vout]"
         )
 
@@ -448,7 +602,7 @@ def build_filter_complex(
         f"[0:v]split=2[vbg][vfg];"
         f"[vbg]scale={out_width}:{out_height}:force_original_aspect_ratio=increase,"
         f"crop={out_width}:{out_height},boxblur=luma_radius={blur_radius}:luma_power=2,"
-        f"eq=brightness=-0.12,setsar=1[bg];"
+        f"eq=brightness=-0.18,setsar=1[bg];"
         f"[vfg]scale={out_width}:-2:force_original_aspect_ratio=decrease,setsar=1[fg];"
         f"[bg][fg]overlay=(W-w)/2:(H-h)/2{sub_suffix}[vout]"
     )

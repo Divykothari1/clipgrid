@@ -10,6 +10,10 @@ export type ProjectStatus =
   | "processing"
   | "failed"
   | "transcribed"
+  | "slicing"
+  | "rendering"
+  | "partially_rendered"
+  | "ready"
   | "cancelled";
 
 export type StageName =
@@ -33,6 +37,19 @@ export const TERMINAL_PHASE2_STATUSES: ReadonlySet<string> = new Set([
   "transcribed",
   "failed",
   "cancelled",
+]);
+
+export const TERMINAL_STATUSES: ReadonlySet<string> = new Set([
+  "transcribed",
+  "partially_rendered",
+  "ready",
+  "failed",
+  "cancelled",
+]);
+
+export const ACTIVE_PHASE3_STATUSES: ReadonlySet<string> = new Set([
+  "slicing",
+  "rendering",
 ]);
 
 export interface ProjectStage {

@@ -1,0 +1,1 @@
+"""ClipGrid backend application package."""

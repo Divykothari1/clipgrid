@@ -19,7 +19,7 @@ router = APIRouter(prefix="/api/v1", tags=["health"])
 
 APP_SERVICE = "clipgrid-api"
 APP_VERSION = "0.1.0"
-APP_PHASE = "phase-3a"
+APP_PHASE = "phase-4a"
 
 
 def _ping_postgres() -> dict[str, Any]:
@@ -83,5 +83,6 @@ def api_health() -> JSONResponse:
             "phase": APP_PHASE,
             "postgres": pg_status,
             "redis": redis_status,
+            "openrouter_configured": get_settings().openrouter_configured,
         },
     )

@@ -1,14 +1,17 @@
-"""Pydantic v2 schemas for /api/v1/projects/{id}/slice|clips and /api/v1/clips/*."""
+"""Pydantic v2 schemas for clips, AI highlights, and Roman Hinglish captions APIs."""
 
 from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.modules.projects.models import TemplateType
+from app.modules.projects.schemas import TranscriptSegment
+
+CaptionScriptType = Literal["original", "roman_hinglish"]
 
 
 class NormalizedBox(BaseModel):
@@ -26,6 +29,7 @@ class SliceProjectRequest(BaseModel):
     blur_strength: int = Field(default=24, ge=4, le=40)
     show_part_badge: bool = True
     show_captions: bool = True
+    caption_script: CaptionScriptType = "original"
     render_batch_size: int = Field(default=3, ge=1, le=50)
     render_all: bool = False
     skip_render: bool = False
@@ -42,6 +46,38 @@ class RenderClipsRequest(BaseModel):
     blur_strength: int | None = Field(default=None, ge=4, le=40)
     show_part_badge: bool | None = None
     show_captions: bool | None = None
+    caption_script: CaptionScriptType | None = None
+
+
+class HighlightsRequest(BaseModel):
+    min_clip_seconds: int | None = Field(default=None, ge=10, le=180)
+    max_clip_seconds: int | None = Field(default=None, ge=15, le=180)
+    max_clips: int | None = Field(default=None, ge=1, le=30)
+    template_type: TemplateType = TemplateType.AUTO
+    facecam_box: NormalizedBox | None = None
+    gameplay_box: NormalizedBox | None = None
+    blur_strength: int = Field(default=24, ge=4, le=40)
+    show_part_badge: bool = True
+    show_captions: bool = True
+    caption_script: CaptionScriptType = "original"
+    render_batch_size: int = Field(default=3, ge=1, le=50)
+    render_all: bool = False
+    skip_render: bool = False
+    use_llm: bool = True
+    allow_fallback: bool = True
+    replace_existing: bool = True
+
+
+class TransliterateCaptionsRequest(BaseModel):
+    force: bool = False
+
+
+class CaptionsStatusResponse(BaseModel):
+    has_devanagari: bool
+    roman_hinglish_ready: bool
+    original_segment_count: int
+    roman_segment_count: int
+    preview_segments: list[TranscriptSegment] = Field(default_factory=list)
 
 
 class ClipResponse(BaseModel):
@@ -61,6 +97,11 @@ class ClipResponse(BaseModel):
     render_config: dict[str, Any]
     transcript_excerpt: str | None
     highlight_score: float | None
+    hook_text: str | None = None
+    highlight_reason: str | None = None
+    analysis_mode: str | None = None
+    caption_script: str = "original"
+    template_reason: str | None = None
     status: str
     output_artifact_key: str | None
     thumbnail_artifact_key: str | None

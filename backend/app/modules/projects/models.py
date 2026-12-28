@@ -153,6 +153,9 @@ class Project(Base):
         default=TemplateType.AUTO.value,
         server_default=TemplateType.AUTO.value,
     )
+    suggested_template: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    template_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    roman_transcript_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
     render_config: Mapped[dict[str, Any]] = mapped_column(
         JSON,
         nullable=False,

@@ -63,6 +63,15 @@ def serialize_clip(clip: Clip, storage: StorageProvider) -> ClipResponse:
         render_config=clip.render_config,
         transcript_excerpt=clip.transcript_excerpt,
         highlight_score=clip.highlight_score,
+        hook_text=clip.hook_text,
+        highlight_reason=clip.highlight_reason,
+        analysis_mode=clip.analysis_mode,
+        caption_script=clip.caption_script or "original",
+        template_reason=(
+            str(clip.render_config.get("template_reason"))
+            if isinstance(clip.render_config, dict) and clip.render_config.get("template_reason")
+            else None
+        ),
         status=clip.status,
         output_artifact_key=clip.output_artifact_key,
         thumbnail_artifact_key=clip.thumbnail_artifact_key,

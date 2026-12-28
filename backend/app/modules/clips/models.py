@@ -84,6 +84,15 @@ class Clip(Base):
 
     transcript_excerpt: Mapped[str | None] = mapped_column(Text, nullable=True)
     highlight_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    hook_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    highlight_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    analysis_mode: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    caption_script: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="original",
+        server_default="original",
+    )
 
     status: Mapped[str] = mapped_column(
         String(32),

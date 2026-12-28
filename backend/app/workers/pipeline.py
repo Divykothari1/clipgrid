@@ -33,6 +33,9 @@ from app.modules.projects.service import (
 )
 
 from .stages.audio import extract_audio_wav
+from .stages.audio_energy import analyze_audio_energy_wav
+from .stages.captions_script import transliterate_transcript_to_roman_hinglish
+from .stages.highlights import plan_ai_highlights, resolve_auto_template
 from .stages.ingest import download_youtube_video, probe_duration_seconds
 from .stages.renderer import DEFAULT_FACECAM_BOX, render_clip_9x16, resolve_template_type
 from .stages.slicer import plan_sequential_slices
@@ -287,6 +290,8 @@ def _build_clip_render_config(
             options.get("show_part_badge", base.get("part_badge", True))
         ),
         "show_captions": bool(options.get("show_captions", True)),
+        "caption_script": str(options.get("caption_script") or "original"),
+        "template_reason": options.get("template_reason"),
         "caption_style": {
             "uppercase": True,
             "words_per_chunk": 4,
@@ -294,6 +299,26 @@ def _build_clip_render_config(
         },
     }
     return cfg
+
+
+def _load_roman_transcript_if_needed(
+    project: Project,
+    storage: StorageProvider,
+    clips: list[Clip],
+    *,
+    requested_script: str | None = None,
+) -> dict[str, Any] | None:
+    needs_roman = (requested_script == "roman_hinglish") or any(
+        (c.caption_script or "original") == "roman_hinglish" for c in clips
+    )
+    if not needs_roman:
+        return None
+    roman_key = project.roman_transcript_key or f"projects/{project.id}/transcript_roman_hinglish.json"
+    if storage.exists(roman_key):
+        loaded = storage.read_json(roman_key)
+        if isinstance(loaded, dict):
+            return loaded
+    return None
 
 
 def _build_clip_event(project: Project, extra: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -456,6 +481,8 @@ def run_clip_pipeline_sync(
                         template_type=resolved_template,
                         render_config=clip_render_cfg,
                         transcript_excerpt=item.get("transcript_excerpt"),
+                        analysis_mode="sequential_slicer",
+                        caption_script=str(opts.get("caption_script") or "original"),
                         status=ClipStatus.PLANNED.value,
                     )
                     db.add(clip)
@@ -550,6 +577,12 @@ def run_clip_pipeline_sync(
         publish_fn(str(pid), _build_clip_event(project))
 
         raw_path = store.get_local_path(raw_stage.artifact_key)
+        roman_transcript_data = _load_roman_transcript_if_needed(
+            project,
+            store,
+            targets,
+            requested_script=opts.get("caption_script"),
+        )
         render_t0 = time.perf_counter()
         any_failed = False
         last_error: str | None = None
@@ -567,6 +600,8 @@ def run_clip_pipeline_sync(
             if override_template:
                 clip.template_type = resolved_template
                 clip.render_config = clip_render_cfg
+                if opts.get("caption_script"):
+                    clip.caption_script = str(opts["caption_script"])
 
             clip.attempt_count += 1
             clip.status = ClipStatus.RENDERING.value
@@ -593,6 +628,8 @@ def run_clip_pipeline_sync(
                     template_type=clip.template_type,
                     render_config=clip.render_config,
                     transcript_data=transcript_data,
+                    caption_script=clip.caption_script or "original",
+                    roman_transcript_data=roman_transcript_data,
                     requested_encoder=settings.video_encoder,
                     out_width=settings.clip_output_width,
                     out_height=settings.clip_output_height,
@@ -690,3 +727,275 @@ async def run_clip_pipeline(
 ) -> str:
     """Async wrapper running the blocking Phase 3 clip pipeline inside a worker thread."""
     return await asyncio.to_thread(run_clip_pipeline_sync, project_id, options or {})
+
+
+def run_highlights_pipeline_sync(
+    project_id: str | uuid.UUID,
+    options: dict[str, Any] | None = None,
+    *,
+    session_factory: sessionmaker[Session] = SessionLocal,
+    storage: StorageProvider | None = None,
+    publish_fn: Callable[[str, dict[str, Any]], bool] = publish_project_event,
+    llm_client: Any = None,
+) -> str:
+    """Execute Phase 4 AI Highlights pipeline: audio energy -> LLM/heuristic -> clips -> render."""
+    opts = dict(options or {})
+    pid = uuid.UUID(str(project_id))
+    store = storage if storage is not None else get_storage_provider()
+    settings = get_settings()
+
+    with session_factory() as db:
+        project = db.get(Project, pid)
+        if project is None:
+            logger.warning("Highlights pipeline skipped: project %s not found.", pid)
+            return "missing"
+
+        stages = stage_map(project)
+        raw_stage = stages.get(StageName.DOWNLOAD.value)
+        audio_stage = stages.get(StageName.EXTRACT_AUDIO.value)
+        transcribe_stage = stages.get(StageName.TRANSCRIBE.value)
+        slice_stage = stages.get(StageName.DETECT_OR_SLICE.value)
+
+        if not raw_stage or not raw_stage.artifact_key or not store.exists(raw_stage.artifact_key):
+            project.status = ProjectStatus.FAILED.value
+            project.failed_stage = StageName.DETECT_OR_SLICE.value
+            project.error_message = "Source video checkpoint is missing."
+            db.commit()
+            publish_fn(str(pid), _build_clip_event(project))
+            return ProjectStatus.FAILED.value
+
+        if (
+            not transcribe_stage
+            or transcribe_stage.status != StageStatus.COMPLETED.value
+            or not transcribe_stage.artifact_key
+            or not store.exists(transcribe_stage.artifact_key)
+        ):
+            project.status = ProjectStatus.FAILED.value
+            project.failed_stage = StageName.DETECT_OR_SLICE.value
+            project.error_message = "Transcript checkpoint is missing. Complete TRANSCRIBE first."
+            db.commit()
+            publish_fn(str(pid), _build_clip_event(project))
+            return ProjectStatus.FAILED.value
+
+        transcript_data = store.read_json(transcribe_stage.artifact_key)
+        if not isinstance(transcript_data, dict):
+            transcript_data = {"segments": []}
+
+        # ---- Stage 04: DETECT_OR_SLICE (AI Highlights) ----
+        if slice_stage is not None:
+            slice_stage.attempt_count += 1
+            slice_stage.status = StageStatus.RUNNING.value
+            slice_stage.started_at = utcnow()
+            slice_stage.completed_at = None
+            slice_stage.error_detail = None
+
+        project.status = ProjectStatus.SLICING.value
+        project.current_stage = StageName.DETECT_OR_SLICE.value
+        project.failed_stage = None
+        project.error_message = None
+        project.updated_at = utcnow()
+        db.commit()
+        db.refresh(project)
+        publish_fn(str(pid), _build_clip_event(project))
+
+        t0 = time.perf_counter()
+        try:
+            duration = project.duration_seconds
+            if duration is None:
+                duration = probe_duration_seconds(store.get_local_path(raw_stage.artifact_key))
+            if duration is None and isinstance(transcript_data.get("duration"), (int, float)):
+                duration = float(transcript_data["duration"])
+            if not duration or duration <= 0:
+                raise ValueError("Unable to determine source video duration for highlights.")
+            project.duration_seconds = duration
+
+            audio_energy: dict[str, Any] | None = None
+            if audio_stage and audio_stage.artifact_key and store.exists(audio_stage.artifact_key):
+                audio_energy = analyze_audio_energy_wav(
+                    store.get_local_path(audio_stage.artifact_key)
+                )
+
+            min_s = int(opts.get("min_clip_seconds") or settings.default_highlight_min_seconds)
+            max_s = int(opts.get("max_clip_seconds") or settings.default_highlight_max_seconds)
+            if max_s < min_s:
+                max_s = min_s
+            max_clips = int(opts.get("max_clips") or settings.default_highlight_max_clips)
+
+            plan = asyncio.run(
+                plan_ai_highlights(
+                    title=project.title,
+                    duration_seconds=duration,
+                    transcript_data=transcript_data,
+                    audio_energy=audio_energy,
+                    llm_client=llm_client,
+                    min_clip_seconds=min_s,
+                    max_clip_seconds=max_s,
+                    max_clips=max_clips,
+                    use_llm=bool(opts.get("use_llm", True)),
+                    allow_fallback=bool(opts.get("allow_fallback", True)),
+                )
+            )
+
+            requested_tpl = str(opts.get("template_type") or project.template_type or "auto")
+            if requested_tpl == "auto":
+                resolved_tpl = plan["suggested_template"]
+                tpl_reason = plan["template_reason"]
+            else:
+                resolved_tpl = resolve_template_type(requested_tpl)
+                tpl_reason = f"Explicitly selected {resolved_tpl}."
+
+            project.suggested_template = plan["suggested_template"]
+            project.template_reason = plan["template_reason"]
+
+            requested_script = str(opts.get("caption_script") or "original")
+            if requested_script == "roman_hinglish":
+                roman_key = f"projects/{pid}/transcript_roman_hinglish.json"
+                if not store.exists(roman_key):
+                    roman_data = asyncio.run(
+                        transliterate_transcript_to_roman_hinglish(
+                            transcript_data, llm_client=llm_client
+                        )
+                    )
+                    store.save_json(roman_key, roman_data)
+                project.roman_transcript_key = roman_key
+
+            plan_key = f"projects/{pid}/highlights_plan.json"
+            energy_summary = None
+            if audio_energy:
+                energy_summary = {
+                    "duration_seconds": audio_energy.get("duration_seconds"),
+                    "median_rms": audio_energy.get("median_rms"),
+                    "max_rms": audio_energy.get("max_rms"),
+                    "peak_count": audio_energy.get("peak_count", 0),
+                    "peaks": audio_energy.get("peaks", []),
+                }
+            full_plan = {
+                "project_id": str(pid),
+                "analysis_mode": plan["analysis_mode"],
+                "model_used": plan.get("model_used"),
+                "fallback_reason": plan.get("fallback_reason"),
+                "suggested_template": plan["suggested_template"],
+                "template_reason": plan["template_reason"],
+                "resolved_template": resolved_tpl,
+                "audio_energy_summary": energy_summary,
+                "total_highlights": len(plan["highlights"]),
+                "highlights": plan["highlights"],
+            }
+            store.save_json(plan_key, full_plan)
+
+            existing_clips = list(
+                db.execute(
+                    select(Clip).where(Clip.project_id == pid).order_by(Clip.part_number.asc())
+                )
+                .scalars()
+                .all()
+            )
+            replace_existing = bool(opts.get("replace_existing", True))
+            start_part_num = 1
+            if replace_existing:
+                for old in existing_clips:
+                    if old.output_artifact_key:
+                        store.delete_prefix(old.output_artifact_key)
+                    if old.thumbnail_artifact_key:
+                        store.delete_prefix(old.thumbnail_artifact_key)
+                    db.delete(old)
+                db.flush()
+            elif existing_clips:
+                start_part_num = max(c.part_number for c in existing_clips) + 1
+
+            new_clip_ids: list[str] = []
+            total_parts_val = len(plan["highlights"]) if replace_existing else (
+                start_part_num - 1 + len(plan["highlights"])
+            )
+            for idx, item in enumerate(plan["highlights"]):
+                clip_tpl = (
+                    item.get("suggested_template")
+                    if requested_tpl == "auto"
+                    and item.get("suggested_template") in ("gaming_split", "cinema_center")
+                    else resolved_tpl
+                )
+                clip_cfg = _build_clip_render_config(
+                    project,
+                    {**opts, "template_reason": tpl_reason, "caption_script": requested_script},
+                    clip_tpl,
+                )
+                clip = Clip(
+                    project_id=pid,
+                    user_id=project.user_id,
+                    part_number=start_part_num + idx,
+                    total_parts=total_parts_val,
+                    title=item["title"],
+                    start_seconds=item["start_seconds"],
+                    end_seconds=item["end_seconds"],
+                    duration_seconds=item["duration_seconds"],
+                    source_mode="ai_highlights",
+                    template_type=clip_tpl,
+                    render_config=clip_cfg,
+                    transcript_excerpt=item.get("transcript_excerpt"),
+                    highlight_score=item.get("highlight_score"),
+                    hook_text=item.get("hook_text"),
+                    highlight_reason=item.get("highlight_reason"),
+                    analysis_mode=plan["analysis_mode"],
+                    caption_script=requested_script,
+                    status=ClipStatus.PLANNED.value,
+                )
+                db.add(clip)
+                db.flush()
+                new_clip_ids.append(str(clip.id))
+
+            elapsed_ms = int(round((time.perf_counter() - t0) * 1000))
+            if slice_stage is not None:
+                slice_stage.status = StageStatus.COMPLETED.value
+                slice_stage.artifact_key = plan_key
+                slice_stage.duration_ms = elapsed_ms
+                slice_stage.completed_at = utcnow()
+            project.clipping_mode = "ai_highlights"
+            project.updated_at = utcnow()
+            db.commit()
+            db.refresh(project)
+            publish_fn(str(pid), _build_clip_event(project))
+        except Exception as exc:
+            err_text = str(exc).strip() or exc.__class__.__name__
+            logger.exception("AI highlights failed for project=%s: %s", pid, err_text)
+            if slice_stage is not None:
+                slice_stage.status = StageStatus.FAILED.value
+                slice_stage.error_detail = err_text
+                slice_stage.completed_at = utcnow()
+            project.status = ProjectStatus.FAILED.value
+            project.failed_stage = StageName.DETECT_OR_SLICE.value
+            project.error_message = err_text
+            project.updated_at = utcnow()
+            db.commit()
+            db.refresh(project)
+            publish_fn(str(pid), _build_clip_event(project))
+            return ProjectStatus.FAILED.value
+
+    # Reuse the checkpointed Phase 3 renderer for Stages 05-06.
+    render_opts: dict[str, Any] = {
+        "run_slice": False,
+        "skip_render": bool(opts.get("skip_render", False)),
+        "render_batch_size": opts.get("render_batch_size"),
+        "render_all": bool(opts.get("render_all", False)),
+        "caption_script": opts.get("caption_script") or "original",
+    }
+    if not replace_existing and not opts.get("render_all"):
+        batch_cap = int(opts.get("render_batch_size") or settings.default_render_batch_size)
+        render_opts["clip_ids"] = new_clip_ids[:batch_cap]
+    elif not replace_existing:
+        render_opts["clip_ids"] = new_clip_ids
+
+    return run_clip_pipeline_sync(
+        project_id,
+        render_opts,
+        session_factory=session_factory,
+        storage=store,
+        publish_fn=publish_fn,
+    )
+
+
+async def run_highlights_pipeline(
+    project_id: str,
+    options: dict[str, Any] | None = None,
+) -> str:
+    """Async wrapper running the blocking Phase 4 highlights pipeline inside a worker thread."""
+    return await asyncio.to_thread(run_highlights_pipeline_sync, project_id, options or {})

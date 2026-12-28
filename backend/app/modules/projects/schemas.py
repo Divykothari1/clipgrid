@@ -124,6 +124,9 @@ class ProjectResponse(BaseModel):
     duration_seconds: float | None
     clipping_mode: str
     template_type: str
+    suggested_template: str | None = None
+    template_reason: str | None = None
+    roman_transcript_key: str | None = None
     render_config: dict[str, Any]
     status: str
     current_stage: str | None

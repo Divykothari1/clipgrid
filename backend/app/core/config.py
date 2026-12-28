@@ -63,6 +63,44 @@ class Settings(BaseSettings):
     )
     clip_subtitle_font: str = Field(default="Arial", alias="CLIP_SUBTITLE_FONT")
 
+    # Phase 4A: OpenRouter LLM scoring & AI highlights defaults
+    openrouter_api_key: str = Field(default="", alias="OPENROUTER_API_KEY")
+    openrouter_base_url: str = Field(
+        default="https://openrouter.ai/api/v1", alias="OPENROUTER_BASE_URL"
+    )
+    openrouter_model: str = Field(default="", alias="OPENROUTER_MODEL")
+    openrouter_fallback_models: str = Field(
+        default="", alias="OPENROUTER_FALLBACK_MODELS"
+    )
+    openrouter_timeout_seconds: float = Field(
+        default=60.0, gt=0, alias="OPENROUTER_TIMEOUT_SECONDS"
+    )
+    openrouter_app_name: str = Field(default="ClipGrid", alias="OPENROUTER_APP_NAME")
+    openrouter_site_url: str = Field(
+        default="http://localhost:3000", alias="OPENROUTER_SITE_URL"
+    )
+    default_highlight_min_seconds: int = Field(
+        default=20, ge=10, le=180, alias="DEFAULT_HIGHLIGHT_MIN_SECONDS"
+    )
+    default_highlight_max_seconds: int = Field(
+        default=60, ge=15, le=180, alias="DEFAULT_HIGHLIGHT_MAX_SECONDS"
+    )
+    default_highlight_max_clips: int = Field(
+        default=6, ge=1, le=30, alias="DEFAULT_HIGHLIGHT_MAX_CLIPS"
+    )
+
+    @property
+    def openrouter_fallback_models_list(self) -> list[str]:
+        return [
+            m.strip()
+            for m in self.openrouter_fallback_models.split(",")
+            if m.strip()
+        ]
+
+    @property
+    def openrouter_configured(self) -> bool:
+        return bool(self.openrouter_api_key.strip())
+
     @property
     def storage_local_path(self) -> Path:
         raw = Path(self.storage_local_dir)

@@ -693,6 +693,8 @@ def render_clip_9x16(
     template_type: str,
     render_config: dict[str, Any] | None = None,
     transcript_data: dict[str, Any] | None = None,
+    caption_script: str = "original",
+    roman_transcript_data: dict[str, Any] | None = None,
     requested_encoder: str = "auto",
     out_width: int = 1080,
     out_height: int = 1920,
@@ -712,6 +714,16 @@ def render_clip_9x16(
     show_captions = bool(cfg.get("show_captions", True))
     use_ass = show_part_badge or show_captions
 
+    effective_script = (caption_script or cfg.get("caption_script") or "original").strip().lower()
+    effective_transcript = transcript_data
+    if effective_script == "roman_hinglish":
+        if roman_transcript_data is None:
+            raise RenderError(
+                "Roman Hinglish captions requested, but transcript_roman_hinglish.json is missing. "
+                "Generate Roman Hinglish captions first."
+            )
+        effective_transcript = roman_transcript_data
+
     resolved_template = resolve_template_type(template_type)
     dest.parent.mkdir(parents=True, exist_ok=True)
     thumb.parent.mkdir(parents=True, exist_ok=True)
@@ -723,7 +735,7 @@ def render_clip_9x16(
     try:
         if use_ass and ass_filename:
             ass_content = generate_ass_subtitles(
-                transcript_data=transcript_data,
+                transcript_data=effective_transcript,
                 clip_start=float(start_seconds),
                 clip_end=float(end_seconds),
                 template_type=resolved_template,
